@@ -2,8 +2,9 @@
 
 Date: 2026-12-04  
 Scope: `/workspace/backend` (Go), `/workspace/frontend` (Vue public), `/workspace/admin` (vben), docs/config, `.htaccess`, env samples.  
+Auth deep-dive (this update): all handlers, middleware, repositories, user model, datascope, JWT/auth service — authentication, authorization, IDOR, privilege escalation, impersonation only for new IDs F09–F11 / negatives.  
 Skipped: `node_modules`, `dist`.  
-Method: static review + JWT forge unit validation (`go test` against default secret).
+Method: full-file static review of authz paths; JWT forge validation against default secret (prior); refresh/access claim equivalence from source.
 
 ## Summary
 
@@ -11,13 +12,16 @@ Method: static review + JWT forge unit validation (`go test` against default sec
 |----|----------|-------|
 | F00 | Critical | Production DB credentials + `jhcms@%` GRANTs committed to git |
 | F01 | Critical | Default JWT secret + claim-trusted authz → full privilege forgery |
-| F02 | High | Broken object-level authz on user mutate/delete/status (cross-tenant) |
+| F02 | High | Broken object-level authz on user mutate/delete/status (cross-tenant); password update bypasses tenant-guarded reset |
 | F03 | High | Default / reset-admin credentials `admin123` committed |
 | F04 | Medium | IDOR: `GET /api/user/:id` has no permission or scope check |
 | F05 | Medium | Google Authenticator bind/unbind/login are non-functional (MFA bypass) |
 | F06 | Medium | TOTP secret exfiltrated to third-party QR API |
 | F07 | Medium | CORS allows `*` with `Allow-Credentials: true` (misconfig → credentialed CSRF/XSS theft) |
 | F08 | Medium | Admin pinia tokens encrypted with hardcoded `VITE_APP_STORE_SECURE_KEY` |
+| F09 | High | Role demotion does not clear `is_admin` → persistent platform permission bypass |
+| F10 | Medium | Refresh token is interchangeable with access token (no `typ` / token-use claim) |
+| F11 | Medium | `GET /api/role/permission/:id` missing permission check (authz config IDOR) |
 
 ---
 
@@ -131,20 +135,42 @@ func (h *UserHandler) DeleteUserByBody(c *gin.Context) {
 	if err := h.userRepo.Delete(req.ID); err != nil {
 ```
 
-`UpdateUserByBody` can set arbitrary passwords with only `system:user:update`; no tenant/path check (unlike `resetPasswordForUser`, which partially checks `EffectiveTenantID`).
+`UpdateUserByBody` can set arbitrary passwords with only `system:user:update`; no tenant/path check. The dedicated reset path **does** check tenant — and is therefore bypassable via `/user/update`:
 
-Seeded `admin` role includes `system:user:delete` / `system:user:update` (`db_init.go` seedRolePermissions).
+```220:226:backend/internal/handler/user_handler.go
+func (h *UserHandler) resetPasswordForUser(c *gin.Context, user *model.User) {
+	if tidVal, ok := c.Get("tenant_id"); ok {
+		if tid, ok2 := tidVal.(string); ok2 && tid != "" && user.EffectiveTenantID() != tid {
+			response.Error(c, "无权操作该用户")
+			return
+		}
+	}
+```
+
+```386:393:backend/internal/handler/user_handler.go
+	if req.Password != "" {
+		hashed, hashErr := utils.HashPassword(req.Password)
+		if hashErr != nil {
+			response.Error(c, "密码处理失败")
+			return
+		}
+		user.Password = hashed
+	}
+```
+
+Seeded `admin` role includes `system:user:delete` / `system:user:update` (`db_init.go` seedRolePermissions) — same codes as super_admin for user management.
 
 **Why controls fail**
 
-Permission middleware only checks capability codes, not whether the target UUID is inside the caller’s subtree. List filtering does not apply to write paths.
+Permission middleware only checks capability codes, not whether the target UUID is inside the caller’s subtree. List filtering does not apply to write paths. The only tenant guard on password reset is on `resetPasswordForUser` / `resetPassword:true`, not on the `password` field of `/user/update`.
 
 **Attack chain**
 
-1. Authenticate as tenant admin (`tenant_admin` / `admin123` after seed, or any admin).
-2. Obtain a victim UUID (support ticket, leaked log, prior API response, IDOR probing).
-3. `POST /api/user/status` `{id, status:0}` or `POST /api/user/delete` `{id}` or `POST /api/user/update` with `password`.
-4. Disable/delete/take over users **outside** the admin’s data scope, including other tenants or platform admins.
+1. Authenticate as tenant admin (seeded `admin` role has `system:user:update` / `delete`).
+2. Obtain a victim UUID (dual-account test, support ticket, F04 IDOR after learning UUID, stolen JWT `user_id` claim).
+3. `POST /api/user/reset-password` with that id → rejected when `EffectiveTenantID` differs (mitigation present).
+4. Bypass: `POST /api/user/update` `{"id":"<victim>","password":"NewPass"}` → succeeds; or `/user/status` / `/user/delete` / `/user/batch-delete` with no scope check.
+5. Impact: cross-tenant account takeover, disable, or delete — including platform super-admin if UUID is known.
 
 ---
 
@@ -199,9 +225,125 @@ func (h *UserHandler) GetUser(c *gin.Context) {
 
 **Attack chain**
 
-1. Login as any user (e.g. `demo_user`).
-2. `GET /api/user/<uuid>` for another account.
-3. Harvest email/phone/role for phishing or further IDOR (F02).
+1. Login as any authenticated user (employee/`user` is enough — route has AuthMiddleware only, no `withPermission`).
+2. Discover another user’s UUID. Concrete oracle for employees: decode own JWT (payload is base64, no secret needed) → `parent_id` is the managing admin’s UUID (`generateTokens` embeds `ParentID`; `AuthMiddleware` trusts it).
+3. `GET /api/user/<parent_id or other uuid>` → username, realName, nickName, email, phone, role, status, createdBy, expireDate.
+4. Feed harvested UUIDs into F02 for write-side takeover when the caller also has `system:user:*`.
+
+---
+
+### F09 — High: Demoting `role` does not clear `is_admin` (privilege persistence)
+
+**Evidence**
+
+Update only changes `Role` / `DataScope`, never `IsAdmin`:
+
+```366:382:backend/internal/handler/user_handler.go
+	if len(bytes.TrimSpace(req.Role)) > 0 {
+		r, rerr := parseUserRoleJSON(req.Role)
+		// ...
+		user.Role = r
+		user.DataScope = dataScopeForRole(r)
+	}
+```
+
+Token minting treats DB `IsAdmin` as platform admin even when `role` is no longer `super_admin`:
+
+```211:220:backend/internal/service/auth_service.go
+	isSuperAdmin := user.Role == "super_admin"
+	isAdmin := user.IsAdmin || isSuperAdmin
+
+	claimBase := TokenClaims{
+		UserID:               user.ID,
+		Username:             user.Username,
+		Role:                 user.Role,
+		TenantID:             user.TenantID(),
+		IsAdmin:              isAdmin,
+		IsPlatformSuperAdmin: isSuperAdmin,
+```
+
+Middleware maps that claim to a global permission bypass (`is_platform_super_admin`) and allows `X-Tenant-Id` override (`tenant.go`).
+
+Seeded platform admin is created with `IsAdmin: true` (`db_init.go` seedDefaultAdmin).
+
+**Why controls fail**
+
+Incident-response / admin UI demotion that only sets `role=user|admin` leaves `users.is_admin=1`. Next login/refresh still issues `is_admin=true` JWTs. Permission checker short-circuits on that flag before any role-permission lookup.
+
+**Attack chain**
+
+1. Account has `is_admin=1` (seeded `admin` superuser, `reset-admin`, or any row with the flag).
+2. Operator demotes via `POST /api/user/update` `{"id":"...","role":"user"}` believing access is revoked.
+3. Attacker logs in again (or refreshes) → JWT still has `is_admin=true` → `is_platform_super_admin` in context.
+4. All `withPermission` checks pass; `X-Tenant-Id` switches tenant context; full platform control retained.
+
+---
+
+### F10 — Medium: Refresh token usable as access token
+
+**Evidence**
+
+Access and refresh tokens are minted from the **same** claim base; only `ExpiresAt` differs — no `typ` / `token_use` / audience distinction:
+
+```224:246:backend/internal/service/auth_service.go
+	// Access Token
+	accessClaims := claimBase
+	accessClaims.RegisteredClaims = jwt.RegisteredClaims{
+		ExpiresAt: jwt.NewNumericDate(accessExpire),
+		// ...
+	}
+	accessToken, err = jwt.NewWithClaims(jwt.SigningMethodHS256, &accessClaims).SignedString([]byte(s.config.JWT.Secret))
+	// ...
+	// Refresh Token
+	refreshClaims := claimBase
+	refreshClaims.RegisteredClaims = jwt.RegisteredClaims{
+		ExpiresAt: jwt.NewNumericDate(refreshExpire),
+```
+
+`AuthMiddleware` accepts any parseable Bearer token via `jwt.ParseToken` with no token-type check. Defaults: access 7200s, refresh 604800s (`config.go`).
+
+**Why controls fail**
+
+Intended short-lived access sessions are bypassed by presenting the long-lived refresh JWT on every API. Stolen refresh tokens (localStorage / F08) grant full API auth for up to 7 days without calling `/auth/refresh`.
+
+**Attack chain**
+
+1. Obtain `refreshToken` from login response (or decrypted store / XSS).
+2. `Authorization: Bearer <refreshToken>` on `GET /api/user/info`, user mutations, etc.
+3. Middleware parses claims successfully → full authenticated session until refresh expiry.
+
+---
+
+### F11 — Medium: Unauthenticated-for-RBAC read of role permission grants
+
+**Evidence**
+
+```225:226:backend/internal/router/router.go
+			roles.GET("/permission/:id", roleHandler.GetRolePermission)
+			roles.POST("/permission", withPermission("system:role:permission", roleHandler.UpdateRolePermission))
+```
+
+```260:274:backend/internal/handler/role_handler.go
+func (h *RoleHandler) GetRolePermission(c *gin.Context) {
+	roleIDStr := c.Param("id")
+	// ... no withPermission, no tenant/created_by check
+	permissionIDs, err := h.roleRepo.GetPermissionIDs(roleIDStr)
+	response.Success(c, gin.H{
+		"permissionIds": permissionIDs,
+		"menuIds":       permissionIDs,
+	})
+}
+```
+
+**Why controls fail**
+
+Write path is gated; read path only requires a valid JWT. Any employee can dump permission UUID sets for any role ID they learn (role list for privileged users, logs, dual-account).
+
+**Attack chain**
+
+1. Login as low-privilege user.
+2. `GET /api/role/permission/<roleUuid>`.
+3. Map which permission IDs are attached to sensitive roles — aids targeted privilege-escalation / F02 follow-on and discloses authorization configuration.
 
 ---
 
@@ -316,6 +458,17 @@ VITE_APP_STORE_SECURE_KEY=please-replace-me-with-your-own-key
 
 ## Notable negatives / out of scope for MEDIUM+
 
+### Authz deep-dive — investigated, **not** validated as exploitable MEDIUM+
+
+- **Impersonate (`POST /api/auth/impersonate`)**: route has no `withPermission`, but `AuthService.canImpersonate` loads the actor from DB and requires `user.Role == "super_admin"`. Regular users / JWT `is_admin` alone cannot impersonate. No second check missing that completes a low-priv chain.
+- **CreateUser / UpdateUser role escalation to `super_admin`**: `canAssignRole` blocks `admin` from assigning `admin` or `super_admin`; only `super_admin` may assign roles that exist in DB. No mass-assignment of `isAdmin` from JSON (Create/Update build fields explicitly).
+- **Profile / security / password / phone / email / google-auth / notification endpoints**: all use `currentUser()` from JWT `user_id` → DB load; cannot target another user; request structs do not bind `role` / `isAdmin`.
+- **JWT `alg` confusion**: `ParseToken` does not assert `token.Method == HS256`, but `golang-jwt/v5` with an HMAC `[]byte` key rejects `none` and asymmetric algs; no complete forge chain without the secret.
+- **Employee datascope on user list**: `UserRepository.List` applies path subtree for non–`super_admin` when `path` is set; list IDOR for employees lacks `system:user:list` in seed (`user` role perms empty). Write-side gap is F02.
+- **Custom-role create without `ParentID`**: admin can create users with custom roles that get `path=/<newId>/` (tenant-root shaped), but seeded/delegable permission assignment does not yield a validated privilege-escalation chain to platform admin without F01/F09.
+
+### Other negatives
+
 - No PHP leftover application code found (only empty `.htaccess` stubs).
 - No live `os/exec`, SSRF `http.Get` client, multipart upload handler, or `InsecureSkipVerify` in Go backend.
 - `r.Static("/uploads", "./uploads")` is mounted but no upload writer exists in current handlers.
@@ -327,9 +480,11 @@ VITE_APP_STORE_SECURE_KEY=please-replace-me-with-your-own-key
 ## Suggested fixes (brief)
 
 1. Fail closed if `JWT_SECRET` missing/weak; rotate; verify alg HS256; load role/`is_admin` from DB per request.
-2. Enforce path/tenant checks on all user/role mutations; deny cross-scope by default.
-3. Remove default passwords from seed/reset-admin; force random password + setup wizard.
-4. Add permission + scope to `GET /user/:id`.
-5. Implement real TOTP verify on bind/login; require re-auth to unbind; generate QR locally.
-6. Disallow CORS `*` when credentials enabled; explicit origin allowlist.
-7. Require unique `VITE_APP_STORE_SECURE_KEY` at build time; prefer httpOnly cookie session store.
+2. Enforce path/tenant checks on all user/role mutations; deny cross-scope by default; apply the same guard to `/user/update` password as `resetPasswordForUser`.
+3. On role demotion, clear `is_admin` (and normalize `path`) in the same transaction; never trust JWT `is_admin` alone for permission short-circuit.
+4. Separate access vs refresh with a `typ` claim; reject refresh tokens in `AuthMiddleware`.
+5. Remove default passwords from seed/reset-admin; force random password + setup wizard.
+6. Add permission + scope to `GET /user/:id` and `GET /role/permission/:id`.
+7. Implement real TOTP verify on bind/login; require re-auth to unbind; generate QR locally.
+8. Disallow CORS `*` when credentials enabled; explicit origin allowlist.
+9. Require unique `VITE_APP_STORE_SECURE_KEY` at build time; prefer httpOnly cookie session store.
